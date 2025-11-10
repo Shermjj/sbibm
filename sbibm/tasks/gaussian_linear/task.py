@@ -56,26 +56,18 @@ class GaussianLinear(Task):
 
         return prior
 
-    def get_simulator(self, max_calls: Optional[int] = None) -> Simulator:
-        """Get function returning samples from simulator given parameters
-
-        Args:
-            max_calls: Maximum number of function calls. Additional calls will
-                result in SimulationBudgetExceeded exceptions. Defaults to None
-                for infinite budget
-
-        Return:
-            Simulator callable
-        """
+    def get_simulator(self, max_calls: Optional[int] = None, N: int = 1) -> Simulator:
+        """Return a simulator that draws N i.i.d. observations per parameter."""
+        precision = self.simulator_params["precision_matrix"]
 
         def simulator(parameters):
-            return pyro.sample(
-                "data",
-                pdist.MultivariateNormal(
-                    loc=parameters,
-                    precision_matrix=self.simulator_params["precision_matrix"],
-                ),
+            # parameters: [dim] or [batch, dim]
+            base = pdist.MultivariateNormal(
+                loc=parameters,
+                precision_matrix=precision,
             )
+            # Expand to produce N i.i.d. samples along a new leading axis
+            return pyro.sample("data", base.expand_by([N]))
 
         return Simulator(task=self, simulator=simulator, max_calls=max_calls)
 
@@ -84,15 +76,15 @@ class GaussianLinear(Task):
         num_observation: Optional[int] = None,
         observation: Optional[torch.Tensor] = None,
     ) -> pdist.Distribution:
-        """Gets posterior
+        """Analytic Gaussian posterior for 1 or N i.i.d. observations.
 
         Args:
-            num_observation: Observation number
-            observation: Instead of passing an observation number, an observation may be
-                passed directly
+            num_observation: Index of the benchmark observation dataset.
+            observation: Either a single vector of shape [dim] or a dataset
+                of shape [N, dim] (N i.i.d. rows).
 
         Returns:
-            Posterior distribution
+            MultivariateNormal posterior distribution.
         """
         assert not (num_observation is None and observation is None)
         assert not (num_observation is not None and observation is not None)
@@ -100,30 +92,27 @@ class GaussianLinear(Task):
         if num_observation is not None:
             observation = self.get_observation(num_observation=num_observation)
 
-        N = 1
-        covariance_matrix = torch.inverse(
-            self.prior_params["precision_matrix"]
-            + N * self.simulator_params["precision_matrix"]
-        )
-        loc = torch.matmul(
-            covariance_matrix,
-            (
-                N
-                * torch.matmul(
-                    self.simulator_params["precision_matrix"], observation.reshape(-1)
-                )
-                + torch.matmul(
-                    self.prior_params["precision_matrix"],
-                    self.prior_params["loc"],
-                )
-            ),
-        )
+        # observation: [dim] or [N, dim]
+        # Reshape to [N, dim] (with N=1 if a single vector was given)
+        Y = observation.reshape(-1, self.dim_data)
+        N = Y.shape[0]
+        y_sum = Y.sum(dim=0)  # [dim]
+
+        Lambda0 = self.prior_params["precision_matrix"]          # [dim, dim]
+        mu0 = self.prior_params["loc"]                           # [dim]
+        Lambdax = self.simulator_params["precision_matrix"]      # [dim, dim]
+
+        # Posterior precision and mean (solve instead of invert)
+        Lambda_post = Lambda0 + N * Lambdax                      # [dim, dim]
+        rhs = Lambda0 @ mu0 + Lambdax @ y_sum                    # [dim]
+        mu_post = torch.linalg.solve(Lambda_post, rhs)           # [dim]
 
         posterior = pdist.MultivariateNormal(
-            loc=loc, covariance_matrix=covariance_matrix
+            loc=mu_post,
+            precision_matrix=Lambda_post,
         )
-
         return posterior
+
 
     def _sample_reference_posterior(
         self,
